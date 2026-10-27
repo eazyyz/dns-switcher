@@ -115,6 +115,42 @@ public final class DNSListStore {
 
     public func load() throws -> [Profile] {
         try ensureExists()
-        return try DNSList.read(file)
+        let original = try Data(contentsOf: file)
+        let profiles = try DNSList.read(file)
+        let legacy = try DNSList.parse(DefaultDNSList.legacyText)
+        let defaults = try DNSList.parse(DefaultDNSList.text)
+        var replacements: [String: Profile] = [:]
+        for profile in profiles {
+            if legacy.contains(where: { $0.name == profile.name && $0.ipv4 == profile.ipv4 &&
+                $0.ipv6 == profile.ipv6 && $0.endpoint == profile.endpoint }),
+               let current = defaults.first(where: { $0.name == profile.name }) {
+                replacements[profile.name] = current
+            }
+        }
+        guard !replacements.isEmpty else { return profiles }
+        // Keep comments, order, custom sections and line endings. Upgrade only
+        // exact historical defaults and save the untouched bytes beside the list.
+        let text = String(decoding: original, as: UTF8.self)
+        var section = ""
+        let updated = text.components(separatedBy: "\n").map { raw -> String in
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{feff}")))
+            if line.hasPrefix("["), line.hasSuffix("]") { section = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces) }
+            guard let replacement = replacements[section], let separator = line.firstIndex(of: "=") else { return raw }
+            let key = line[..<separator].trimmingCharacters(in: .whitespaces).lowercased()
+            let value: String
+            switch key {
+            case "ipv4": value = replacement.ipv4.joined(separator: ",")
+            case "ipv6": value = replacement.ipv6.joined(separator: ",")
+            case "doh": value = replacement.endpoint
+            default: return raw
+            }
+            return "\(key)=\(value)" + (raw.hasSuffix("\r") ? "\r" : "")
+        }.joined(separator: "\n")
+        let result = try DNSList.parse(updated)
+        let backup = file.appendingPathExtension("backup-" + UUID().uuidString)
+        try original.write(to: backup, options: .withoutOverwriting)
+        guard try Data(contentsOf: file) == original else { throw SwitcherError("Список DNS изменился во время обновления. Откройте меню снова.") }
+        try Data(updated.utf8).write(to: file, options: .atomic)
+        return result
     }
 }

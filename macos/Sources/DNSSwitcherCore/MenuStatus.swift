@@ -39,8 +39,7 @@ public struct MenuStatus {
 
     public func isSelected(_ profile: Profile) -> Bool {
         guard let active = activeProfile else { return false }
-        // Numbering can change after editing; a changed endpoint must not appear applied.
-        return active.name == profile.name && active.ipv4 == profile.ipv4 &&
-            active.ipv6 == profile.ipv6 && active.endpoint == profile.endpoint
+        // The running profile may contain a healthy subset or verified host replacements.
+        return active.name == profile.name && active.endpoint == profile.endpoint
     }
 }

@@ -153,7 +153,7 @@ public struct DoHClient {
 
     public func query(_ data: Data, server: String) throws -> Data {
         guard let url = URL(string: profile.endpoint), url.scheme?.lowercased() == "https", let host = url.host,
-              profile.ipv4.contains(server) else { throw SwitcherError("Некорректный DoH-профиль.") }
+              server.withCString({ address in var value = in_addr(); return inet_pton(AF_INET, address, &value) == 1 }) else { throw SwitcherError("Некорректный DoH-профиль.") }
         let response = try run("/usr/bin/curl", [
             "--disable", "--silent", "--noproxy", "*", "--proto", "=https", "--connect-timeout", "3", "--max-time", "4",
             "--resolve", "\(host):\(url.port ?? 443):\(server)", "--max-filesize", "65535",
@@ -175,20 +175,62 @@ public struct DoHClient {
     }
 
     public func resolve(_ data: Data) -> Data {
+        resolve(data, transport: { try query($0, server: $1) })
+    }
+
+    func resolve(_ data: Data, transport: (Data, String) throws -> Data) -> Data {
         let servers = Bool.random() ? profile.ipv4 : profile.ipv4.reversed()
-        for server in servers {
-            if let result = try? query(data, server: server) { return result }
+        let deadline = Date().addingTimeInterval(8)
+        // A transient transport failure or upstream SERVFAIL/REFUSED must not
+        // prevent trying another server (or retrying a sole working upstream).
+        for _ in 0..<2 {
+            for server in servers {
+                guard Date() < deadline else { return DNSMessage.failure(for: data) }
+                if let result = try? transport(data, server), DNSMessage.validate(result, for: data),
+                   ![2, 5].contains(Int(result[3] & 15)) { return result }
+            }
         }
         return DNSMessage.failure(for: data)
     }
 
-    public func check() throws {
-        for server in profile.ipv4 {
-            let result = try query(DNSMessage.probe, server: server)
-            guard DNSMessage.validate(result, for: DNSMessage.probe, requireAnswer: true) else {
-                throw SwitcherError("DoH \(server): нет ответа на проверочный запрос.")
-            }
-            print("  DoH \(server): DNS через HTTPS работает")
+    // Discovery only provides candidates: each address must pass authenticated
+    // HTTPS and a DNS wire query before it can become an upstream.
+    func healthyProfile(test: (String) -> Bool, discover: () -> [String]) throws -> Profile {
+        var addresses = profile.ipv4.filter(test)
+        if addresses.isEmpty {
+            var seen = Set(profile.ipv4)
+            addresses = discover().filter { seen.insert($0).inserted }.prefix(8).filter(test)
         }
+        guard !addresses.isEmpty else {
+            throw SwitcherError("Нет доступных DoH-серверов \(profile.name). Настройки сети не изменены.")
+        }
+        return Profile(key: profile.key, name: profile.name, ipv4: addresses,
+                       ipv6: profile.ipv6, endpoint: profile.endpoint)
+    }
+
+    @discardableResult
+    public func check() throws -> Profile {
+        try healthyProfile(test: { server in
+            do {
+                let result = try query(DNSMessage.probe, server: server)
+                guard DNSMessage.validate(result, for: DNSMessage.probe, requireAnswer: true) else {
+                    throw SwitcherError("DoH \(server): нет ответа на проверочный запрос.")
+                }
+                print("  DoH \(server): DNS через HTTPS работает")
+                return true
+            } catch {
+                print("  Пропущен \(server): \(error.localizedDescription)")
+                return false
+            }
+        }, discover: {
+            guard let host = URL(string: profile.endpoint)?.host,
+                  let result = try? run("/usr/bin/dscacheutil", ["-q", "host", "-a", "name", host], timeout: 5),
+                  result.status == 0 else { return [] }
+            return String(decoding: result.output, as: UTF8.self).components(separatedBy: "\n").compactMap { line in
+                let parts = line.split(separator: ":", maxSplits: 1)
+                guard parts.count == 2, parts[0] == "ip_address" else { return nil }
+                return parts[1].trimmingCharacters(in: .whitespaces)
+            }
+        })
     }
 }

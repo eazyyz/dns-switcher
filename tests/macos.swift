@@ -75,6 +75,70 @@ test("user list initialization never overwrites edits or an intentionally empty 
     catch {}
 }
 
+test("historical defaults upgrade with a byte-exact backup while custom edits survive") {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let store = DNSListStore(file: folder.appendingPathComponent("dns-user.txt"))
+    let legacy = try String(contentsOfFile: "macos/Resources/dns-legacy.txt", encoding: .utf8)
+    let custom = "# keep this comment\n[Custom]\nipv4=192.0.2.5\ndoh=https://custom.example/query\n"
+    let original = Data(("\u{feff}" + legacy + custom).replacingOccurrences(of: "\n", with: "\r\n").utf8)
+    try original.write(to: store.file)
+    let upgraded = try store.load()
+    try expect(Array(upgraded.prefix(3)) == Array(defaultProfiles.prefix(3)), "old defaults were not upgraded")
+    try expect(upgraded.last?.name == "Custom", "custom entry lost")
+    let updated = try String(contentsOf: store.file, encoding: .utf8)
+    try expect(updated.contains(custom.replacingOccurrences(of: "\n", with: "\r\n")), "custom text changed")
+    try expect(updated.hasPrefix("\u{feff}"), "BOM lost")
+    let backups = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.contains(".backup-") }
+    try expect(backups.count == 1 && (try Data(contentsOf: backups[0])) == original, "backup differs")
+    _ = try store.load()
+    try expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 2, "migration repeated")
+    let edited = legacy.replacingOccurrences(of: "143.20.64.55", with: "192.0.2.77")
+    try Data(edited.utf8).write(to: store.file)
+    try expect(try store.load()[0].ipv4[0] == "192.0.2.77", "customized builtin overwritten")
+}
+
+test("healthy selection skips dead servers, verifies discoveries and fails closed") {
+    let profile = Profile(key: "2", name: "Test", ipv4: ["192.0.2.1", "192.0.2.2"], ipv6: [], endpoint: "https://dns.example/query")
+    let client = DoHClient(profile: profile)
+    let subset = try client.healthyProfile(test: { $0 == "192.0.2.2" }, discover: { throwawayDiscovery(); return [] })
+    try expect(subset.ipv4 == ["192.0.2.2"] && profile.ipv4.count == 2, "selection changed source or retained dead address")
+    var attempts: [String] = []
+    let fallback = try client.healthyProfile(test: { attempts.append($0); return $0 == "192.0.2.3" }, discover: { ["192.0.2.1", "192.0.2.3", "192.0.2.3"] })
+    try expect(fallback.ipv4 == ["192.0.2.3"] && attempts == ["192.0.2.1", "192.0.2.2", "192.0.2.3"], "unverified/duplicate fallback")
+    do { _ = try client.healthyProfile(test: { _ in false }, discover: { ["192.0.2.4"] }); throw SwitcherError("dead provider accepted") }
+    catch let error as SwitcherError where error.message == "dead provider accepted" { throw error }
+    catch {}
+}
+func throwawayDiscovery() { fatalError("hostname lookup must not run when a configured server works") }
+
+test("upstream retries recover transient failures and preserve NXDOMAIN") {
+    let client = DoHClient(profile: Profile(key: "2", name: "Test", ipv4: ["192.0.2.1"], ipv6: [], endpoint: "https://dns.example/query"))
+    for failure in ["transport", "SERVFAIL", "REFUSED"] {
+        var calls = 0
+        let response = client.resolve(DNSMessage.probe, transport: { query, _ in
+            calls += 1
+            if calls > 1 { return answer(query) }
+            if failure == "transport" { throw SwitcherError("timeout") }
+            var result = DNSMessage.failure(for: query)
+            if failure == "REFUSED" { result[3] = 0x85 }
+            return result
+        })
+        try expect(calls == 2 && DNSMessage.validate(response, for: DNSMessage.probe, requireAnswer: true), "failed retry: \(failure)")
+    }
+    var calls = 0
+    let nxdomain = client.resolve(DNSMessage.probe, transport: { query, _ in
+        calls += 1
+        var result = DNSMessage.failure(for: query); result[3] = 0x83
+        return result
+    })
+    try expect(calls == 1 && nxdomain[3] & 15 == 3, "NXDOMAIN was retried or replaced")
+    calls = 0
+    let failed = client.resolve(DNSMessage.probe, transport: { _, _ in calls += 1; throw SwitcherError("offline") })
+    try expect(calls == 2 && failed[3] & 15 == 2, "retries must be bounded")
+}
+
 test("all four Windows profiles and IPv6 addresses are preserved") {
     try expect(defaultProfiles.map { $0.key } == ["2", "3", "4", "5"], "profile keys")
     try expect(defaultProfiles.allSatisfy { !$0.ipv4.isEmpty && $0.endpoint.hasPrefix("https://") }, "endpoints")
@@ -180,6 +244,8 @@ test("menu selection follows connected services, daemon health and pending recov
     try expect(active.isSelected(profile) && !active.isAutomatic && !active.needsAttention, "connected profile selection")
     let renumbered = Profile(key: "99", name: profile.name, ipv4: profile.ipv4, ipv6: profile.ipv6, endpoint: profile.endpoint)
     try expect(active.isSelected(renumbered), "renumbered profile lost selection")
+    let filtered = Profile(key: profile.key, name: profile.name, ipv4: [profile.ipv4[1]], ipv6: [], endpoint: profile.endpoint)
+    try expect(MenuStatus(services: [proxy], profile: filtered, running: true, pending: false).isSelected(profile), "healthy subset lost checkmark")
     let edited = Profile(key: profile.key, name: profile.name, ipv4: profile.ipv4, ipv6: profile.ipv6, endpoint: "https://example.com/new")
     try expect(!active.isSelected(edited), "unapplied edit appears selected")
     for running in [false, true] {

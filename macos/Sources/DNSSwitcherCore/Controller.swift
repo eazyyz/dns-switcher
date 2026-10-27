@@ -188,10 +188,8 @@ public final class Controller {
             let services = try NetworkSettings().snapshot()
             guard !services.isEmpty else { throw SwitcherError("Физические Ethernet/Wi-Fi подключения не найдены.") }
             guard services.contains(where: { $0.connected }) else { throw SwitcherError("Нет подключённого Ethernet/Wi-Fi для проверки. Настройки не изменены.") }
-            if let profile = profile {
-                print("Проверка каждого DoH-сервера перед переключением…")
-                try DoHClient(profile: profile).check()
-            }
+            print("Проверка доступных DoH-серверов перед переключением…")
+            let profile = try profile.map { try DoHClient(profile: $0).check() }
             let previous = try currentProfile()
             // Persist rollback state before changing DNS.
             try save(Recovery(services: services, profile: previous), pendingFile)
@@ -204,7 +202,7 @@ public final class Controller {
                 try NetworkSettings().apply(services, servers: profile == nil ? nil : ["127.0.0.1"])
                 try flush()
                 print("Проверка DNS и подключения…")
-                if let profile = profile { try DoHClient(profile: profile).check() }
+                if profile != nil && !localProbe() { throw SwitcherError("Локальный DoH-сервис не отвечает.") }
                 try checkInternet()
                 if profile == nil { try removeDaemonFiles() }
                 try fm.removeItem(at: pendingFile)
