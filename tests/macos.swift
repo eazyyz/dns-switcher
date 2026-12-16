@@ -30,6 +30,9 @@ func answer(_ query: Data = DNSMessage.probe) -> Data {
     bytes[2] = 0x81; bytes[3] = 0x80; bytes[7] = 1
     return Data(bytes + [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34])
 }
+func profileText(_ profile: Profile) -> String {
+    "[\(profile.name)]\nipv4=\(profile.ipv4.joined(separator: ","))\nipv6=\(profile.ipv6.joined(separator: ","))\ndoh=\(profile.endpoint)\n"
+}
 
 test("shared TXT parser fixtures, editing, removal and dynamic numbering") {
     struct Fixture: Decodable {
@@ -52,6 +55,18 @@ test("shared TXT parser fixtures, editing, removal and dynamic numbering") {
         }
     }
     try expect(try DNSList.read(URL(fileURLWithPath: "lists/dns-defaults.txt")) == defaultProfiles, "embedded template mismatch")
+}
+
+test("Windows launcher default templates match the shared list") {
+    for path in ["windows/DNS-Switcher.bat", "windows/TrayCore.ps1"] {
+        let source = try String(contentsOfFile: path, encoding: .utf8).replacingOccurrences(of: "\r\n", with: "\n")
+        guard let start = source.range(of: "$defaultListText = @'\n"),
+              let end = source.range(of: "\n'@", range: start.upperBound..<source.endIndex) else {
+            throw SwitcherError("\(path): default list here-string not found")
+        }
+        let embedded = String(source[start.upperBound..<end.lowerBound])
+        try expect(try DNSList.parse(embedded) == defaultProfiles, "\(path): embedded defaults differ from lists/dns-defaults.txt")
+    }
 }
 
 test("user list initialization never overwrites edits or an intentionally empty list") {
@@ -80,7 +95,10 @@ test("historical defaults upgrade with a byte-exact backup while custom edits su
     defer { try? FileManager.default.removeItem(at: folder) }
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let store = DNSListStore(file: folder.appendingPathComponent("dns-user.txt"))
-    let legacy = try String(contentsOfFile: "macos/Resources/dns-legacy.txt", encoding: .utf8)
+    let legacyText = try String(contentsOfFile: "macos/Resources/dns-legacy.txt", encoding: .utf8)
+    let legacyProfiles = try DNSList.parse(legacyText, allowDuplicateNames: true)
+    var seen = Set<String>()
+    let legacy = legacyProfiles.filter { seen.insert($0.name).inserted }.map(profileText).joined(separator: "\n")
     let custom = "# keep this comment\n[Custom]\nipv4=192.0.2.5\ndoh=https://custom.example/query\n"
     let original = Data(("\u{feff}" + legacy + custom).replacingOccurrences(of: "\n", with: "\r\n").utf8)
     try original.write(to: store.file)
@@ -97,6 +115,29 @@ test("historical defaults upgrade with a byte-exact backup while custom edits su
     let edited = legacy.replacingOccurrences(of: "143.20.64.55", with: "192.0.2.77")
     try Data(edited.utf8).write(to: store.file)
     try expect(try store.load()[0].ipv4[0] == "192.0.2.77", "customized builtin overwritten")
+}
+
+test("every historical default version upgrades once and stays idempotent") {
+    let legacyText = try String(contentsOfFile: "macos/Resources/dns-legacy.txt", encoding: .utf8)
+    let legacyProfiles = try DNSList.parse(legacyText, allowDuplicateNames: true)
+    try expect(legacyProfiles.count == 6, "historical versions missing")
+    for old in legacyProfiles {
+        guard let current = defaultProfiles.first(where: { $0.name == old.name }) else {
+            throw SwitcherError("\(old.name): no current default")
+        }
+        try expect(old.ipv4 != current.ipv4 || old.ipv6 != current.ipv6 || old.endpoint != current.endpoint,
+                   "\(old.name): legacy list contains a current default")
+        let expected = Profile(key: "2", name: current.name, ipv4: current.ipv4, ipv6: current.ipv6, endpoint: current.endpoint)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = DNSListStore(file: folder.appendingPathComponent("dns-user.txt"))
+        try Data(profileText(old).utf8).write(to: store.file)
+        try expect(try store.load() == [expected], "\(old.name) \(old.ipv4): legacy version was not upgraded")
+        try expect(try store.load() == [expected], "\(old.name): upgrade changed result")
+        let backups = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.contains(".backup-") }
+        try expect(backups.count == 1, "\(old.name) \(old.ipv4): migration repeated")
+    }
 }
 
 test("healthy selection skips dead servers, verifies discoveries and fails closed") {
@@ -139,13 +180,22 @@ test("upstream retries recover transient failures and preserve NXDOMAIN") {
     try expect(calls == 2 && failed[3] & 15 == 2, "retries must be bounded")
 }
 
-test("all four Windows profiles and IPv6 addresses are preserved") {
-    try expect(defaultProfiles.map { $0.key } == ["2", "3", "4", "5"], "profile keys")
+test("all default profiles and IPv6 addresses are preserved") {
+    let names = ["Bezmezhau DNS", "DNS-AI", "GeoHide (Россия)",
+                 "MagicDNS", "Перевал DNS", "Dagami DNS", "Dagami Luma", "Malw.link DNS"]
+    try expect(defaultProfiles.map { $0.name } == names, "default profile names")
+    try expect(defaultProfiles.map { $0.key } == (0..<names.count).map { String($0 + 2) }, "profile keys")
     try expect(defaultProfiles.allSatisfy { !$0.ipv4.isEmpty && $0.endpoint.hasPrefix("https://") }, "endpoints")
-    try expect(defaultProfiles[0].ipv4 == ["181.215.40.49", "31.58.216.201"], "Bezmezhau addresses")
-    try expect(defaultProfiles[1].ipv4 == ["194.87.196.13", "45.151.102.219"], "DNS-AI addresses")
-    try expect(defaultProfiles[1].ipv6 == ["2a00:b700:5::3:62", "2a12:5940:d4ef::219"], "IPv6")
-    try expect(defaultProfiles[2].ipv4 == ["37.230.192.51"], "GeoHide address")
+    try expect(defaultProfiles[0].ipv4 == ["185.236.10.189", "31.58.216.201"], "Bezmezhau addresses")
+    try expect(defaultProfiles[1].ipv4 == ["45.15.184.29", "46.29.165.153"], "DNS-AI addresses")
+    try expect(defaultProfiles[1].ipv6 == ["2a12:5940:d4ef::2", "2a00:b700:3::1:96"], "DNS-AI IPv6")
+    try expect(defaultProfiles[2].ipv4 == ["193.233.112.88", "37.230.192.51"], "GeoHide addresses")
+    try expect(defaultProfiles[3].ipv4 == ["217.144.190.216", "109.120.187.249"], "MagicDNS addresses")
+    try expect(defaultProfiles[4].ipv4 == ["153.80.200.170"], "Pereval address")
+    try expect(defaultProfiles[5].ipv4 == ["48.102.213.179"], "Dagami address")
+    try expect(defaultProfiles[6].ipv4 == ["91.218.247.249"], "Dagami Luma address")
+    try expect(defaultProfiles[7].ipv4 == ["179.254.166.171", "164.5.224.81"], "Malw.link IPv4")
+    try expect(defaultProfiles[7].ipv6 == ["2a12:bec4:1bb0:27dd::2", "2a13:82c0:0:d::3"], "Malw.link IPv6")
     let data = try JSONEncoder().encode(defaultProfiles)
     let decoded = try JSONDecoder().decode([Profile].self, from: data)
     try expect(decoded == defaultProfiles, "profile round trip")

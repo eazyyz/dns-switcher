@@ -39,7 +39,7 @@ public enum DNSList {
         }
     }
 
-    public static func parse(_ text: String) throws -> [Profile] {
+    public static func parse(_ text: String, allowDuplicateNames: Bool = false) throws -> [Profile] {
         guard text.utf8.count <= maximumBytes else { throw SwitcherError("Список DNS превышает 256 КБ.") }
         var profiles: [Profile] = []
         var names = Set<String>()
@@ -60,7 +60,9 @@ public enum DNSList {
                                       ipv4: try addresses("ipv4"), ipv6: try addresses("ipv6"),
                                       endpoint: fields["doh"] ?? "")
                 try validate(profile)
-                guard names.insert(current.lowercased()).inserted else { throw SwitcherError("Название DNS повторяется.") }
+                if !allowDuplicateNames {
+                    guard names.insert(current.lowercased()).inserted else { throw SwitcherError("Название DNS повторяется.") }
+                }
                 profiles.append(profile)
             } catch { throw SwitcherError("Строка \(sectionLine): \(error.localizedDescription)") }
         }
@@ -117,7 +119,8 @@ public final class DNSListStore {
         try ensureExists()
         let original = try Data(contentsOf: file)
         let profiles = try DNSList.read(file)
-        let legacy = try DNSList.parse(DefaultDNSList.legacyText)
+        // Historical defaults may repeat a name (older versions of one provider).
+        let legacy = try DNSList.parse(DefaultDNSList.legacyText, allowDuplicateNames: true)
         let defaults = try DNSList.parse(DefaultDNSList.text)
         var replacements: [String: Profile] = [:]
         for profile in profiles {

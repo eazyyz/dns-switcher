@@ -2,7 +2,7 @@
 
 DNS Switcher - программа для смены DNS на Windows 11 и macOS 12+. DNS с прокси используют для доступа к нейросетям и другим сервисам с геоблокировкой.
 
-По умолчанию в списке доступны Bezmezhau DNS, DNS-AI, GeoHide (Россия) и Comss.one DNS.
+По умолчанию в списке доступны Bezmezhau DNS, DNS-AI, GeoHide (Россия), MagicDNS, Перевал DNS, Dagami DNS (с резервным Dagami Luma) и Malw.link DNS.
 Можно добавить свои или убрать ненужные. Доступность сайтов зависит от выбранного провайдера.
 
 **[Скачать — GitHub Releases](https://github.com/eazyyz/dns-switcher/releases)**
@@ -59,9 +59,9 @@ xattr -dr com.apple.quarantine "/Applications/DNS Switcher.app"
 
 ```ini
 [Мой DNS]
-ipv4=181.215.40.49,31.58.216.201
+ipv4=185.236.10.189,31.58.216.201
 ipv6=
-doh=https://dns.bezmezhau.com/dns-query
+doh=https://sync.bezmezhau.com/dns-query
 ```
 
 `ipv4` и `doh` обязательны; `ipv6` можно оставить пустым. Адреса разделяются запятыми, а `doh` должен содержать HTTPS-адрес сервера DoH. Названия записей должны быть уникальными.

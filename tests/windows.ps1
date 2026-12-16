@@ -35,10 +35,10 @@ try {
         $launchBody = $Body.Replace('if ($LibraryOnly) { return }', 'if ($LibraryOnly) { Initialize-DnsList $args[0]; return }')
         & ([scriptblock]::Create($launchBody)) -LibraryOnly $Path
     } $body $path
-    Assert-Test (@(Read-DnsListFile $path).Count -eq 4) 'BAT launcher scope did not seed the default list'
+    Assert-Test (@(Read-DnsListFile $path).Count -eq 8) 'BAT launcher scope did not seed the default list'
     Remove-Item -LiteralPath $path
     Initialize-DnsList $path
-    Assert-Test (@(Read-DnsListFile $path).Count -eq 4) 'Default list was not seeded'
+    Assert-Test (@(Read-DnsListFile $path).Count -eq 8) 'Default list was not seeded'
     $custom = "[Custom]`nipv4=192.168.1.2`ndoh=https://dns.example/query`n"
     [IO.File]::WriteAllText($path,$custom,[Text.UTF8Encoding]::new($false))
     Initialize-DnsList $path

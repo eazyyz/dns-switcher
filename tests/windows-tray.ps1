@@ -25,7 +25,7 @@ Write-Output 'PASS shared automatic DNS transaction and rollback/error propagati
 $testList = Join-Path ([IO.Path]::GetTempPath()) ('dns-tray-' + [guid]::NewGuid() + '/dns-user.txt')
 try {
     $names = @(& (Join-Path $root 'windows/TrayBackend.ps1') -Action list -ListPath $testList)
-    if ($names.Count -ne 4) { throw 'Backend did not return four defaults' }
+    if ($names.Count -ne 8) { throw 'Backend did not return all defaults' }
     foreach ($name in $names) { [void][Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($name)) }
     Write-Output 'PASS tray backend defaults and encoded profile names'
 } finally {
@@ -47,9 +47,9 @@ function Get-DnsClientServerAddress {
     [pscustomobject]@{ServerAddresses=@($addresses)}
 }
 if ((Get-ActiveDnsName $profiles) -ne '#auto') { throw 'DHCP DNS must be automatic, regardless of router address' }
-$script:testManual = '83.220.169.155,212.109.195.93'
-$script:testV4 = @('83.220.169.155','212.109.195.93')
-if ((Get-ActiveDnsName $profiles) -ne 'Comss.one DNS') { throw 'Active Comss profile not detected' }
+$script:testManual = '217.144.190.216,109.120.187.249'
+$script:testV4 = @('217.144.190.216','109.120.187.249')
+if ((Get-ActiveDnsName $profiles) -ne 'MagicDNS') { throw 'Active MagicDNS profile not detected' }
 $script:testV6 = @('2001:db8::1')
 if ((Get-ActiveDnsName $profiles) -ne '#other') { throw 'Unexpected IPv6 must not claim profile is active' }
 $script:testV4 = @($profiles[1].V4)
