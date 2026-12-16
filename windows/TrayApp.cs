@@ -1,4 +1,5 @@
-using System;
+﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -75,8 +76,20 @@ internal sealed class TrayContext : ApplicationContext
     private DateTime listModified;
     private DateTime lastRefresh = DateTime.MinValue;
     private string activeName = "#unknown";
+    private string[] profileNames = new string[0];
+    private string listSnapshot;
     private bool disposed;
     private bool busy;
+    private bool checking;
+    private int pingGeneration;
+    private Dictionary<string, PingResult> pingResults = new Dictionary<string, PingResult>(StringComparer.Ordinal);
+    private ToolStripMenuItem pingItem;
+    private sealed class PingResult
+    {
+        public bool Ok;
+        public int LatencyMs;
+        public string Detail;
+    }
     public TrayContext()
     {
         using (var stream = typeof(Program).Assembly.GetManifestResourceStream("AppIcon.ico"))
@@ -87,6 +100,7 @@ internal sealed class TrayContext : ApplicationContext
         menu.Font = new Font("Segoe UI", 9F);
         menu.ShowImageMargin = false;
         menu.ShowCheckMargin = true;
+        menu.ShowItemToolTips = true;
         menu.Padding = new Padding(5);
         icon = new NotifyIcon { Icon = appIcon, Text = "DNS Switcher", ContextMenuStrip = menu, Visible = true };
         icon.DoubleClick += async delegate { await ShowStatus(); };
@@ -117,15 +131,49 @@ internal sealed class TrayContext : ApplicationContext
         listModified = readVersion;
         var lines = names.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
         activeName = lines.Length > 0 ? Encoding.UTF8.GetString(Convert.FromBase64String(lines[0])) : "#unknown";
+        var parsedNames = new List<string>();
+        for (int i = 1; i < lines.Length; i++) parsedNames.Add(Encoding.UTF8.GetString(Convert.FromBase64String(lines[i])));
+        profileNames = parsedNames.ToArray();
+        string snapshot = error == null ? GetListSnapshot() : null;
+        if (snapshot == null || snapshot != listSnapshot)
+        {
+            pingGeneration++;
+            pingResults.Clear();
+            listSnapshot = snapshot;
+        }
+        BuildMenu();
+        SetBusy(false);
+        if (error != null) icon.ShowBalloonTip(4000, "Не удалось обновить DNS", "Исправьте список или проверьте настройки сети. Автоматический DNS доступен.", ToolTipIcon.Warning);
+    }
+    private static string GetListSnapshot()
+    {
+        try
+        {
+            byte[] bytes = File.ReadAllBytes(Program.ListPath);
+            ulong hash = 14695981039346656037UL;
+            foreach (byte value in bytes) { hash ^= value; hash *= 1099511628211UL; }
+            return bytes.Length.ToString() + ":" + hash.ToString("x16");
+        }
+        catch { return ""; }
+    }
+    private void BuildMenu()
+    {
         for (int i = menu.Items.Count - 1; i >= 0; i--) menu.Items[i].Dispose();
         menu.Items.Clear();
         Item("Текущие настройки DNS…", async delegate { await ShowStatus(); });
         menu.Items.Add(new ToolStripSeparator());
         Item("Автоматический DNS", async delegate { await Apply(""); }).Checked = activeName == "#auto";
-        for (int i = 1; i < lines.Length; i++)
+        pingItem = Item(checking ? "Проверка DNS…" : "Проверить DNS (пинг)…", async delegate { await CheckPing(); });
+        pingItem.Enabled = !checking && profileNames.Length > 0;
+        for (int i = 0; i < profileNames.Length; i++)
         {
-            string name = Encoding.UTF8.GetString(Convert.FromBase64String(lines[i]));
-            Item(name.Replace("&", "&&"), async delegate { await Apply(name); }).Checked = activeName == name;
+            string name = profileNames[i];
+            PingResult result = null;
+            string title = name;
+            if (pingResults.TryGetValue(name, out result)) title += FormatPingSuffix(result);
+            var profileItem = Item(title.Replace("&", "&&"), async delegate { await Apply(name); });
+            profileItem.Checked = activeName == name;
+            if (result != null && !string.IsNullOrEmpty(result.Detail)) profileItem.ToolTipText = result.Detail;
         }
         menu.Items.Add(new ToolStripSeparator());
         Item("Изменить список DNS…", delegate {
@@ -145,8 +193,77 @@ internal sealed class TrayContext : ApplicationContext
             } catch (Exception ex) { Error(ex); }
         };
         Item("Выход", delegate { ExitThread(); });
-        SetBusy(false);
-        if (error != null) icon.ShowBalloonTip(4000, "Не удалось обновить DNS", "Исправьте список или проверьте настройки сети. Автоматический DNS доступен.", ToolTipIcon.Warning);
+    }
+    private static string FormatPingSuffix(PingResult result)
+    {
+        return result.Ok ? " · " + result.LatencyMs + " мс" : " · нет ответа";
+    }
+    private async Task CheckPing()
+    {
+        if (busy || checking) return;
+        int generation = pingGeneration;
+        string startSnapshot = listSnapshot;
+        checking = true;
+        if (pingItem != null) { pingItem.Text = "Проверка DNS…"; pingItem.Enabled = false; }
+        string output = null;
+        string error = null;
+        try { output = await Task.Run(() => Program.Run("ping", "", Program.ListPath)); }
+        catch (Exception ex) { error = ex.Message; }
+        if (disposed) return;
+        checking = false;
+        string endSnapshot = GetListSnapshot();
+        if (generation != pingGeneration || startSnapshot == null || endSnapshot != startSnapshot)
+        {
+            if (endSnapshot != listSnapshot)
+            {
+                pingGeneration++;
+                pingResults.Clear();
+            }
+            BuildMenu();
+            return;
+        }
+        if (error != null)
+        {
+            BuildMenu();
+            Error(new Exception(error));
+            return;
+        }
+        try
+        {
+            pingResults = ParsePingOutput(output);
+            BuildMenu();
+        }
+        catch (Exception ex)
+        {
+            BuildMenu();
+            Error(ex);
+        }
+    }
+    private Dictionary<string, PingResult> ParsePingOutput(string output)
+    {
+        var parsed = new Dictionary<string, PingResult>(StringComparer.Ordinal);
+        var lines = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        foreach (string line in lines)
+        {
+            var parts = line.Split(new[] { '\t' }, 4);
+            if (parts.Length != 4 || (parts[1] != "OK" && parts[1] != "FAIL")) throw new Exception("Некорректный ответ проверки DNS.");
+            string name = Encoding.UTF8.GetString(Convert.FromBase64String(parts[0]));
+            string detail = Encoding.UTF8.GetString(Convert.FromBase64String(parts[3])).Replace("\r\n", "\n").Replace("\r", "\n").Replace("\n", Environment.NewLine);
+            bool ok = parts[1] == "OK";
+            int latency = 0;
+            if (parts[2].Length > 0)
+            {
+                if (!int.TryParse(parts[2], out latency) || latency < 0) throw new Exception("Некорректная задержка в ответе проверки DNS.");
+            }
+            else if (ok) throw new Exception("Некорректный ответ проверки DNS.");
+            if (!ok && parts[2].Length > 0) throw new Exception("Некорректный ответ проверки DNS.");
+            if (parsed.ContainsKey(name)) throw new Exception("Повторяющийся профиль в ответе проверки DNS.");
+            parsed[name] = new PingResult { Ok = ok, LatencyMs = latency, Detail = detail };
+        }
+        if (parsed.Count != profileNames.Length) throw new Exception("Неполный ответ проверки DNS.");
+        foreach (string name in profileNames)
+            if (!parsed.ContainsKey(name)) throw new Exception("Неполный ответ проверки DNS.");
+        return parsed;
     }
     private static bool StartupEnabled()
     {

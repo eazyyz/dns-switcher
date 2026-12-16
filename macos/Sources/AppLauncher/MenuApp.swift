@@ -4,6 +4,7 @@ import DNSSwitcherCore
 final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let store = DNSListStore()
     private let queue = DispatchQueue(label: "com.eazyyz.dns-switcher.menu")
+    private let pingQueue = DispatchQueue(label: "com.eazyyz.dns-switcher.ping", qos: .userInitiated)
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private var profiles: [Profile] = []
@@ -13,6 +14,9 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var feedback: String?
     private var busy = false
     private var refreshing = false
+    private var checking = false
+    private var pingGeneration = 0
+    private var pingStore = DNSPingStore()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let identifier = Bundle.main.bundleIdentifier,
@@ -55,7 +59,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         image?.isTemplate = true
         statusItem.button?.image = image
         statusItem.button?.title = image == nil ? "DNS" : ""
-        statusItem.button?.toolTip = "DNS Switcher — \(busy ? "Переключение DNS…" : statusError ?? status?.summary ?? "Чтение настроек…")"
+        statusItem.button?.toolTip = "DNS Switcher — \(busy ? "Переключение DNS…" : checking ? "Проверка DNS…" : statusError ?? status?.summary ?? "Чтение настроек…")"
         menu.removeAllItems()
         menu.addItem(item("DNS Switcher"))
         menu.addItem(item(busy ? "Переключение DNS…" : statusError ?? status?.summary ?? "Чтение настроек…"))
@@ -64,10 +68,16 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let automatic = item("Автоматический DNS", action: #selector(selectDNS(_:)), enabled: !busy)
         automatic.state = status?.isAutomatic == true ? .on : .off
         menu.addItem(automatic)
+        let ping = item(checking ? "Проверка DNS…" : "Проверить DNS (пинг)…",
+                        action: #selector(checkDNS), enabled: !busy && !checking && listError == nil && !profiles.isEmpty)
+        menu.addItem(ping)
+        menu.addItem(.separator())
         for profile in profiles {
-            let entry = item(profile.name, action: #selector(selectDNS(_:)), enabled: !busy)
+            let result = pingStore.result(for: profile)
+            let entry = item(profile.name + (result?.suffix ?? ""), action: #selector(selectDNS(_:)), enabled: !busy)
             entry.representedObject = profile
             entry.state = status?.isSelected(profile) == true ? .on : .off
+            if let detail = result?.detail, !detail.isEmpty { entry.toolTip = detail }
             menu.addItem(entry)
         }
         if let listError = listError {
@@ -99,12 +109,53 @@ final class MenuApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 self.refreshing = false
                 switch list {
-                case .success(let profiles): self.profiles = profiles; self.listError = nil
-                case .failure(let error): self.profiles = []; self.listError = error.localizedDescription
+                case .success(let profiles):
+                    self.setProfiles(profiles)
+                    self.listError = nil
+                case .failure(let error):
+                    self.setProfiles([])
+                    self.listError = error.localizedDescription
                 }
                 switch state {
                 case .success(let status): self.status = status; self.statusError = nil
                 case .failure: self.status = nil; self.statusError = "Не удалось прочитать настройки DNS"
+                }
+                self.render()
+            }
+        }
+    }
+
+    private func setProfiles(_ newProfiles: [Profile]) {
+        let changed = profiles.map(DNSPingSnapshot.init) != newProfiles.map(DNSPingSnapshot.init)
+        profiles = newProfiles
+        if changed {
+            pingGeneration &+= 1
+            pingStore.clear()
+        } else {
+            pingStore.reconcile(with: newProfiles)
+        }
+    }
+
+    @objc private func checkDNS() {
+        guard !busy, !checking, !profiles.isEmpty, listError == nil else { return }
+        let snapshot = profiles
+        let generation = pingGeneration
+        checking = true
+        render()
+        pingQueue.async {
+            let result = Result { try DNSPing.check(profiles: snapshot, transport: DoHClient.pingTransport) }
+            DispatchQueue.main.async {
+                self.checking = false
+                switch result {
+                case .success(let results):
+                    if generation == self.pingGeneration,
+                       snapshot.map(DNSPingSnapshot.init) == self.profiles.map(DNSPingSnapshot.init) {
+                        self.pingStore.store(results, for: snapshot)
+                    }
+                case .failure(let error):
+                    if generation == self.pingGeneration {
+                        self.showError("Не удалось проверить DNS", error.localizedDescription)
+                    }
                 }
                 self.render()
             }

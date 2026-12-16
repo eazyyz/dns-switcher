@@ -174,6 +174,22 @@ public struct DoHClient {
         return body
     }
 
+    public func pingResponse(address: String, query: Data = DNSMessage.probe) -> Result<DNSPingHTTPResponse, DNSPingFailure> {
+        guard let url = URL(string: profile.endpoint), url.scheme?.lowercased() == "https", let host = url.host,
+              address.withCString({ value in var storage = in_addr(); return inet_pton(AF_INET, value, &storage) == 1 }) else {
+            return .failure(.network)
+        }
+        guard let response = try? run("/usr/bin/curl", [
+            "--disable", "--silent", "--noproxy", "*", "--proto", "=https", "--connect-timeout", "3", "--max-time", "4",
+            "--resolve", "\(host):\(url.port ?? 443):\(address)", "--max-filesize", "65535",
+            "--header", "Content-Type: application/dns-message", "--header", "Accept: application/dns-message",
+            "--data-binary", "@-", "--write-out", "\n%{http_code}|%{content_type}|%{time_total}", profile.endpoint
+        ], input: query, timeout: 6) else {
+            return .failure(.network)
+        }
+        return DNSPing.parseCurlResponse(response.output, status: response.status)
+    }
+
     public func resolve(_ data: Data) -> Data {
         resolve(data, transport: { try query($0, server: $1) })
     }
@@ -206,6 +222,11 @@ public struct DoHClient {
         }
         return Profile(key: profile.key, name: profile.name, ipv4: addresses,
                        ipv6: profile.ipv6, endpoint: profile.endpoint)
+    }
+
+    @discardableResult
+    public static func pingTransport(_ profile: Profile, _ address: String) -> Result<DNSPingHTTPResponse, DNSPingFailure> {
+        DoHClient(profile: profile).pingResponse(address: address)
     }
 
     @discardableResult

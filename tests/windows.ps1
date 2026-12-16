@@ -59,6 +59,13 @@ try {
     $embedded = @(Read-DnsListText $defaultListText)
     Assert-Test (($canonical | ConvertTo-Json -Depth 5 -Compress) -ceq ($embedded | ConvertTo-Json -Depth 5 -Compress)) 'Embedded defaults do not match the shared template'
     Write-Output 'PASS defaults, editing, preservation, empty lists, invalid-list preservation, UTF-8 and template parity'
+    $buildSource = [IO.File]::ReadAllText((Join-Path $root 'windows/build.ps1'), [Text.Encoding]::UTF8)
+    $references = @([regex]::Matches($buildSource, '/reference:([^ ]+)') | ForEach-Object { $_.Groups[1].Value })
+    Assert-Test (@($references | Where-Object { $_ -notin @('System.Windows.Forms.dll','System.Drawing.dll') }).Count -eq 0) 'Windows build added new references'
+    foreach ($resource in @('DohProbe.cs','TrayCore.ps1','TrayBackend.ps1')) {
+        Assert-Test ($buildSource.Contains("/resource:`$PSScriptRoot/$resource,$resource")) "Embedded resource missing: $resource"
+    }
+    Write-Output 'PASS Windows EXE build uses existing references and embedded resources'
 } finally {
     if ([IO.Directory]::Exists($directory)) { Remove-Item -LiteralPath $directory -Recurse -Force }
 }

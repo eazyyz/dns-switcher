@@ -220,11 +220,15 @@ function Test-DohResponse([byte[]]$bytes) {
     return $true
 }
 
-function Test-DohServerAddress([string]$Endpoint, [string]$Address) {
+function Initialize-DohProbe {
     if (-not ('DohProbe' -as [type])) {
         if ($script:DohProbeSource) { Add-Type -TypeDefinition $script:DohProbeSource }
         else { Add-Type -Path (Join-Path $PSScriptRoot 'DohProbe.cs') }
     }
+}
+
+function Test-DohServerAddress([string]$Endpoint, [string]$Address) {
+    Initialize-DohProbe
     try {
         $bytes = [DohProbe]::Query($Endpoint, $Address)
         return (Test-DohResponse $bytes)
@@ -232,6 +236,99 @@ function Test-DohServerAddress([string]$Endpoint, [string]$Address) {
         Write-Host "  Пропущен ${Address}: $($_.Exception.Message)" -ForegroundColor Yellow
         return $false
     }
+}
+
+function ConvertTo-DohPingErrorLabel([string]$ErrorCode) {
+    if ($ErrorCode -eq 'timeout') { return 'таймаут' }
+    if ($ErrorCode -match '^HTTP\s+(\d+)$') { return "HTTP $($Matches[1])" }
+    if ($ErrorCode -like 'invalid*') { return 'неверный ответ DoH' }
+    return 'TLS/сеть'
+}
+
+function Get-DohPingAddressSummary($Result) {
+    $address = [string]$Result.Address
+    if (-not $Result.Ok) {
+        $reason = ConvertTo-DohPingErrorLabel ([string]$Result.Error)
+        return [pscustomobject]@{ Ok=$false; LatencyMs=$null; Address=$address; Detail="${address}: $reason" }
+    }
+    if ($null -eq $Result.Body -or -not (Test-DohResponse ([byte[]]$Result.Body))) {
+        return [pscustomobject]@{ Ok=$false; LatencyMs=$null; Address=$address; Detail="${address}: неверный ответ DoH" }
+    }
+    $latency = [int]$Result.LatencyMs
+    if ($latency -lt 0) { $latency = 0 }
+    return [pscustomobject]@{ Ok=$true; LatencyMs=$latency; Address=$address; Detail="${address}: ${latency} мс" }
+}
+
+function Get-DohPingProfileSummary([string]$Name, $AddressResults) {
+    $details = [Collections.Generic.List[string]]::new()
+    $latencies = [Collections.Generic.List[int]]::new()
+    foreach ($result in @($AddressResults)) {
+        if ($null -eq $result) { continue }
+        $addressSummary = Get-DohPingAddressSummary $result
+        $details.Add($addressSummary.Detail)
+        if ($addressSummary.Ok) { $latencies.Add([int]$addressSummary.LatencyMs) }
+    }
+    $minimum = $null
+    if ($latencies.Count -gt 0) {
+        $minimum = ($latencies | Measure-Object -Minimum).Minimum
+        $minimum = [int]$minimum
+    }
+    [pscustomobject]@{
+        Name = $Name
+        Ok = ($null -ne $minimum)
+        LatencyMs = $minimum
+        Detail = ($details -join "`n")
+    }
+}
+
+function ConvertTo-DohPingProfileSummaries($Profiles, $Results) {
+    $flat = @($Results)
+    $index = 0
+    foreach ($profile in @($Profiles)) {
+        $count = @($profile.V4).Count
+        if ($index + $count -gt $flat.Count) { throw 'Неполный ответ проверки DNS.' }
+        $slice = @()
+        for ($i = 0; $i -lt $count; $i++) { $slice += $flat[$index + $i] }
+        $index += $count
+        Get-DohPingProfileSummary ([string]$profile.Name) $slice
+    }
+}
+
+function Format-DohPingLine($Summary) {
+    $name = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$Summary.Name))
+    $status = if ($Summary.Ok) { 'OK' } else { 'FAIL' }
+    $latency = if ($Summary.Ok -and $null -ne $Summary.LatencyMs) { [string][int]$Summary.LatencyMs } else { '' }
+    $detail = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$Summary.Detail))
+    "$name`t$status`t$latency`t$detail"
+}
+
+function ConvertFrom-DohPingLine([string]$Line) {
+    $parts = $Line -split "`t", 4
+    if ($parts.Length -ne 4 -or $parts[1] -cnotin @('OK','FAIL')) { throw 'Некорректная строка результата проверки DNS.' }
+    $name = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[0]))
+    $detail = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[3]))
+    $latency = $null
+    if ($parts[2]) {
+        $parsed = 0
+        if (-not [int]::TryParse($parts[2], [ref]$parsed) -or $parsed -lt 0) { throw 'Некорректная задержка проверки DNS.' }
+        $latency = $parsed
+    }
+    if ($parts[1] -ceq 'OK' -and $null -eq $latency) { throw 'Некорректная строка результата проверки DNS.' }
+    if ($parts[1] -ceq 'FAIL' -and $null -ne $latency) { throw 'Некорректная строка результата проверки DNS.' }
+    [pscustomobject]@{ Name=$name; Ok=($parts[1] -ceq 'OK'); LatencyMs=$latency; Detail=$detail }
+}
+
+function Get-DohPingSuffix($Summary) {
+    if ($Summary.Ok) { return " · $([int]$Summary.LatencyMs) мс" }
+    return ' · нет ответа'
+}
+
+function Get-DohPingTitle([string]$Name, $Summary) {
+    return $Name + (Get-DohPingSuffix $Summary)
+}
+
+function Get-DohPingTooltip($Summary) {
+    return [string]$Summary.Detail
 }
 
 function Get-DohHostAddresses([string]$Endpoint) {

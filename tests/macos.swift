@@ -441,5 +441,91 @@ test("real loopback UDP and TCP proxy, split frames and persistent connections")
     catch {}
 }
 
+test("DNS ping parses curl latency and classifies response failures") {
+    let body = answer()
+    let ok = DNSPing.parseCurlResponse(body + Data("\n200|application/dns-message|0.0384".utf8), status: 0)
+    guard case .success(let response) = ok else { throw SwitcherError("curl output rejected") }
+    try expect(response.latencyMs == 38 && response.status == 200 && response.body == body, "latency/body parsing")
+    let withCharset = DNSPingHTTPResponse(latencyMs: 12, status: 200, contentType: "application/dns-message; charset=utf-8", body: body)
+    try expect(DNSPing.evaluate(.success(withCharset), address: "192.0.2.1").latencyMs == 12, "content type parameter")
+    for (status, expected): (Int32, DNSPingFailure) in [(28, .timeout), (7, .network), (35, .network)] {
+        guard case .failure(let failure) = DNSPing.parseCurlResponse(Data(), status: status) else { throw SwitcherError("curl status ignored") }
+        try expect(failure == expected, "curl status classification: \(status)")
+    }
+    let httpFailure = DNSPing.parseCurlResponse(body + Data("\n503|text/plain|0.250".utf8), status: 0)
+    guard case .success(let httpResponse) = httpFailure else { throw SwitcherError("HTTP response parsing") }
+    try expect(DNSPing.evaluate(.success(httpResponse), address: "192.0.2.1").failure == .http(503), "HTTP code not kept")
+    let html = DNSPingHTTPResponse(latencyMs: 20, status: 200, contentType: "text/html", body: Data("<html>200</html>".utf8))
+    try expect(DNSPing.evaluate(.success(html), address: "192.0.2.1").failure == .invalidResponse, "HTML accepted")
+    let malformed = DNSPingHTTPResponse(latencyMs: 20, status: 200, contentType: "application/dns-message", body: Data([0x12, 0x34]))
+    try expect(DNSPing.evaluate(.success(malformed), address: "192.0.2.1").failure == .invalidResponse, "malformed DNS accepted")
+    var nxdomain = [UInt8](DNSMessage.probe); nxdomain[2] = 0x81; nxdomain[3] = 0x83
+    var servfail = [UInt8](DNSMessage.probe); servfail[2] = 0x81; servfail[3] = 0x82
+    for bytes in [nxdomain, servfail] {
+        let response = DNSPingHTTPResponse(latencyMs: 20, status: 200, contentType: "application/dns-message", body: Data(bytes))
+        try expect(DNSPing.evaluate(.success(response), address: "192.0.2.1").failure == .invalidResponse, "DNS error rcode accepted")
+    }
+}
+
+test("DNS ping aggregates profiles, minimum latency and address details") {
+    let first = Profile(key: "2", name: "MagicDNS", ipv4: ["192.0.2.1", "192.0.2.2"], ipv6: ["2001:db8::1"], endpoint: "https://dns.example/query")
+    let fullFailure = Profile(key: "3", name: "GeoHide (Россия)", ipv4: ["192.0.2.3", "192.0.2.4"], ipv6: [], endpoint: "https://dns2.example/query")
+    let partial = Profile(key: "4", name: "Custom", ipv4: ["192.0.2.5", "192.0.2.6"], ipv6: [], endpoint: "https://custom.example/dns-query")
+    let body = answer()
+    let lock = NSLock()
+    var checked: [String] = []
+    let results = try DNSPing.check(profiles: [first, fullFailure, partial], concurrency: 3, transport: { profile, address in
+        lock.lock(); checked.append("\(profile.name)|\(address)"); lock.unlock()
+        switch address {
+        case "192.0.2.1": return .success(DNSPingHTTPResponse(latencyMs: 55, status: 200, contentType: "application/dns-message", body: body))
+        case "192.0.2.2": return .success(DNSPingHTTPResponse(latencyMs: 38, status: 200, contentType: "application/dns-message", body: body))
+        case "192.0.2.3": return .failure(.timeout)
+        case "192.0.2.4": return .failure(.http(503))
+        case "192.0.2.5": return .success(DNSPingHTTPResponse(latencyMs: 91, status: 200, contentType: "application/dns-message", body: body))
+        default: return .failure(.network)
+        }
+    })
+    try expect(results.map { $0.profile.name } == ["MagicDNS", "GeoHide (Россия)", "Custom"], "profile order")
+    try expect(results[0].latencyMs == 38 && results[0].isAvailable, "minimum latency")
+    try expect(results[0].detail == "192.0.2.1: 55 мс\n192.0.2.2: 38 мс", "success detail order")
+    try expect(results[1].latencyMs == nil && !results[1].isAvailable, "failed profile available")
+    try expect(results[1].suffix == " · нет ответа" && results[1].detail == "192.0.2.3: таймаут\n192.0.2.4: HTTP 503", "failure formatting")
+    try expect(results[2].latencyMs == 91, "custom profile latency")
+    try expect(results[2].detail == "192.0.2.5: 91 мс\n192.0.2.6: TLS/сеть", "partial failure detail")
+    try expect(results[0].suffix == " · 38 мс" && first.name + results[0].suffix == "MagicDNS · 38 мс", "suffix format")
+    try expect(Set(checked) == Set(["MagicDNS|192.0.2.1", "MagicDNS|192.0.2.2", "GeoHide (Россия)|192.0.2.3",
+                                    "GeoHide (Россия)|192.0.2.4", "Custom|192.0.2.5", "Custom|192.0.2.6"]), "IPv4 coverage and IPv6 omission")
+    let nxdomain = [
+        "192.0.2.1": DNSPingAddressResult.failure(address: "192.0.2.1", .invalidResponse),
+        "192.0.2.2": DNSPingAddressResult.failure(address: "192.0.2.2", .invalidResponse)
+    ]
+    let invalid = DNSPing.check(profiles: [first], probe: { _, address in nxdomain[address]! })
+    try expect(!invalid[0].isAvailable && invalid[0].detail.contains("неверный ответ DoH"), "invalid DNS detail")
+}
+
+test("DNS ping results reset when the profile snapshot changes") {
+    let original = Profile(key: "2", name: "MagicDNS", ipv4: ["192.0.2.1"], ipv6: ["2001:db8::1"], endpoint: "https://dns.example/query")
+    var store = DNSPingStore()
+    let result = DNSPingProfileResult(profile: original, addresses: [.success(address: "192.0.2.1", latencyMs: 38)])
+    store.store([result], for: [original])
+    try expect(store.result(for: original)?.latencyMs == 38, "stored result")
+    try expect(!store.reconcile(with: [original]), "identical snapshot reset")
+    let renumbered = Profile(key: "17", name: original.name, ipv4: original.ipv4, ipv6: original.ipv6, endpoint: original.endpoint)
+    try expect(!store.reconcile(with: [renumbered]), "key renumbering reset results")
+    try expect(store.result(for: original)?.latencyMs == 38, "result lost on identical refresh")
+    let changes = [
+        Profile(key: "2", name: "MagicDNS", ipv4: ["192.0.2.9"], ipv6: original.ipv6, endpoint: original.endpoint),
+        Profile(key: "2", name: "MagicDNS", ipv4: original.ipv4, ipv6: [], endpoint: original.endpoint),
+        Profile(key: "2", name: "Other", ipv4: original.ipv4, ipv6: original.ipv6, endpoint: original.endpoint),
+        Profile(key: "2", name: "MagicDNS", ipv4: original.ipv4, ipv6: original.ipv6, endpoint: "https://other.example/query")
+    ]
+    var state = DNSPingStore()
+    for changed in changes {
+        state.store([result], for: [original])
+        try expect(state.reconcile(with: [changed]), "edited profile did not reset results")
+        try expect(state.result(for: original) == nil, "stale result survived profile edit")
+    }
+}
+
 print("\n\(passed) passed, \(failed) failed. System DNS was not changed.")
 exit(failed == 0 ? 0 : 1)
